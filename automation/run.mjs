@@ -1,11 +1,13 @@
-// Receipts Only autopilot: picks unused finds from the sheet, renders a video
-// with maker.html in a hidden browser, uploads it to YouTube as a Short, and
-// records what it used in data/state.json.
+// Oopbuy autopilot: picks unused finds from the sheet, makes videos in a hidden
+// browser, and posts them: YouTube Shorts (receipt style, maker.html) and
+// TikTok through Buffer (neon countdown, maker-neon.html).
+// Records what it used in data/state.json.
 //
 // Env:
 //   FORCE=1            post now, ignoring the schedule
-//   DRY_RUN=1          make the video but do not upload
-//   YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN   (GitHub secrets)
+//   DRY_RUN=1          make the videos but do not post
+//   YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN     (YouTube)
+//   BUFFER_API_KEY, CLOUDINARY_CLOUD, CLOUDINARY_PRESET  (TikTok via Buffer)
 
 import { chromium } from 'playwright';
 import http from 'node:http';
@@ -72,6 +74,23 @@ export function toItems(rows, code) {
                link: recode(link, code), added: Date.parse(g('added')) || 0, order: i });
   }
   return out;
+}
+
+/* ---------------- brand filter ---------------- */
+// Branded finds on agent sites are usually replicas. YouTube and TikTok remove
+// videos that promote counterfeits and strike the account, so the autopilot
+// never posts a find whose name mentions one of these brands.
+const BRANDS = ['louis vuitton', 'lv', 'gucci', 'prada', 'dior', 'chanel', 'hermes', 'hermès', 'balenciaga', 'versace', 'fendi',
+  'givenchy', 'burberry', 'ysl', 'saint laurent', 'celine', 'bottega', 'loewe', 'valentino', 'moncler', 'canada goose',
+  'chrome hearts', 'off-white', 'off white', 'bape', 'supreme', 'stussy', 'stüssy', 'fear of god', 'fog essentials',
+  'nike', 'jordan', 'dunk', 'yeezy', 'adidas', 'new balance', 'asics', 'converse', 'vans', 'ralph lauren', 'polo ralph',
+  'lacoste', 'stone island', 'cp company', 'arcteryx', "arc'teryx", 'the north face', 'tnf', 'north face', 'trapstar',
+  'corteiz', 'crtz', 'sp5der', 'hellstar', 'gallery dept', 'amiri', 'rhude', 'palm angels', 'denim tears',
+  'rolex', 'cartier', 'vivienne westwood', 'miu miu', 'goyard', 'airpods', 'pandora', 'tiffany', 'van cleef',
+  'ugg', 'timberland', 'dr martens', 'patagonia', 'carhartt', 'maison margiela', 'margiela', 'rick owens', 'kith'];
+export function isBranded(name, extra = []) {
+  const n = ' ' + String(name).toLowerCase().replace(/[^a-z0-9'éè\-]+/g, ' ') + ' ';
+  return BRANDS.concat(extra).some(b => n.includes(' ' + String(b).toLowerCase() + ' '));
 }
 
 /* ---------------- schedule ---------------- */
@@ -149,13 +168,13 @@ function serve(dir) {
     }).listen(0, '127.0.0.1', () => res(srv));
   });
 }
-export async function render(job) {
+export async function render(job, pageFile = 'maker.html') {
   const srv = await serve(ROOT);
   const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
   try {
     const page = await browser.newPage();
     page.on('console', m => { if (m.type() === 'error') log('page:', m.text()); });
-    await page.goto(`http://127.0.0.1:${srv.address().port}/maker.html`);
+    await page.goto(`http://127.0.0.1:${srv.address().port}/${pageFile}`);
     await page.waitForFunction(() => typeof window.renderJob === 'function');
     const r = await page.evaluate(async job => {
       const r = await window.renderJob(job, () => {});
@@ -199,55 +218,164 @@ export async function upload(bytes, mime, meta) {
   return j.id;
 }
 
+/* ---------------- TikTok via Buffer ---------------- */
+// TikTok doesn't let personal tools post publicly, so the video goes to a
+// public link (Cloudinary) and Buffer, which TikTok has approved, posts it.
+export async function hostVideo(bytes) {
+  const cloud = env.CLOUDINARY_CLOUD, preset = env.CLOUDINARY_PRESET;
+  if (!cloud || !preset) throw new Error('Missing CLOUDINARY_CLOUD or CLOUDINARY_PRESET secret.');
+  const form = new FormData();
+  form.append('file', new Blob([bytes], { type: 'video/mp4' }), 'video.mp4');
+  form.append('upload_preset', preset);
+  const r = await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(cloud.trim())}/video/upload`, { method: 'POST', body: form });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.secure_url) throw new Error('Video hosting (Cloudinary) failed: ' + (j.error?.message || r.status) + '. Check the cloud name and that the upload preset is Unsigned.');
+  return j.secure_url;
+}
+async function buffer(query) {
+  const r = await fetch('https://api.buffer.com', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${String(env.BUFFER_API_KEY).trim()}` },
+    body: JSON.stringify({ query })
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.errors) throw new Error('Buffer said: ' + (j.errors ? j.errors.map(e => e.message).join('; ') : r.status) + (r.status === 401 ? '. Check the BUFFER_API_KEY secret.' : ''));
+  return j.data;
+}
+export async function tiktokChannel() {
+  const d = await buffer('query GetOrganizations { account { organizations { id name } } }');
+  for (const org of d.account.organizations || []) {
+    const c = await buffer(`query GetChannels { channels(input: { organizationId: ${JSON.stringify(org.id)} }) { id name service } }`);
+    const tt = (c.channels || []).find(ch => /tiktok/i.test(ch.service));
+    if (tt) return tt;
+  }
+  throw new Error('No TikTok account connected in Buffer. Connect it at buffer.com first.');
+}
+export async function postTikTok(videoUrl, text) {
+  const ch = await tiktokChannel();
+  const dueAt = new Date(Date.now() + 3 * 60000).toISOString(); // a few minutes out so Buffer can fetch the video
+  // Same shape as Buffer's "Create Scheduled Post" / "Create Video Post" examples.
+  const d = await buffer(`mutation CreatePost {
+    createPost(input: {
+      text: ${JSON.stringify(text)}
+      channelId: ${JSON.stringify(ch.id)}
+      schedulingType: automatic
+      mode: customScheduled
+      dueAt: ${JSON.stringify(dueAt)}
+      assets: [{ video: { url: ${JSON.stringify(videoUrl)}, metadata: { thumbnailOffset: 1500 } } }]
+    }) {
+      ... on PostActionSuccess { post { id } }
+      ... on MutationError { message }
+    }
+  }`);
+  if (!d.createPost?.post?.id) throw new Error('Buffer would not create the TikTok post: ' + (d.createPost?.message || 'unknown error'));
+  return { id: d.createPost.post.id, channel: ch.name, dueAt };
+}
+export function tiktokCaption(title, tt) {
+  // #oopbuy and #ooptask are required on every TikTok caption.
+  let tags = String(tt.HASHTAGS || '').replace(/#shorts\b/gi, '').replace(/\s+/g, ' ').trim();
+  for (const t of ['#ooptask', '#oopbuy']) if (!new RegExp(t + '(?![\\w])', 'i').test(tags)) tags = t + ' ' + tags;
+  return `${title}\nEvery link is in my bio. Affiliate links.\n${tags.trim()}`.slice(0, 2000);
+}
+const COUNTDOWN_TITLES = [
+  (n, under) => `${n} Oopbuy finds under $${under}`,
+  n => `${n} Oopbuy finds you need`,
+  (n, under) => `Top ${n} finds under $${under}`,
+  n => `Rating ${n} cheap Oopbuy finds`
+];
+export function tiktokJob(job, picked, tt, runIndex) {
+  const max = Math.max(0, ...picked.map(i => (isNaN(i.priceNum) ? 0 : i.priceNum)));
+  const title = COUNTDOWN_TITLES[runIndex % COUNTDOWN_TITLES.length](picked.length, niceCeil(max || 5));
+  return { ...job, title,
+    outro: 'All of these are on my site. Link in bio.',
+    site: (tt.STORE_URL || '').replace(/^https?:\/\//, '').replace(/\/$/, ''),
+    offer: tt.SIGNUP_OFFER || '',
+    voice: tt.VOICE || job.voice };
+}
+
 /* ---------------- main ---------------- */
 async function main() {
   const cfg = JSON.parse(await fs.readFile(path.join(ROOT, 'config.json'), 'utf8'));
   const state = JSON.parse(await fs.readFile(STATE_FILE, 'utf8').catch(() => '{}'));
   state.used ||= {}; state.posted ||= {}; state.history ||= [];
   const force = env.FORCE === '1' || env.FORCE === 'true';
-  const dry = env.DRY_RUN === '1' || env.DRY_RUN === 'true' || !env.YT_REFRESH_TOKEN;
+  const tt = cfg.TIKTOK || {};
+  const targets = (cfg.POST_TO || ['youtube']).map(t => String(t).toLowerCase());
+  const ready = { youtube: !!env.YT_REFRESH_TOKEN, tiktok: !!env.BUFFER_API_KEY };
+  const dry = env.DRY_RUN === '1' || env.DRY_RUN === 'true' || !targets.some(t => ready[t]);
 
   const slot = force ? { key: 'manual ' + new Date().toISOString() } : dueSlot(new Date(), cfg.TIMEZONE, cfg.POST_TIMES, state.posted);
   if (!slot) { log('Nothing due right now.'); return; }
-  log('Posting for slot:', slot.key, dry ? '(dry run: no upload)' : '');
+  log('Posting for slot:', slot.key, '| to:', targets.join(' + '), dry ? '(dry run: no posting)' : '');
 
   if (/PASTE/i.test(cfg.INVITE_CODE || '')) log('WARNING: INVITE_CODE in config.json is still the placeholder. Links will not earn.');
   const csv = await (await fetch(cfg.CSV_URL, { cache: 'no-store' })).text();
-  const items = toItems(parseCsv(csv), /PASTE/i.test(cfg.INVITE_CODE || '') ? '' : cfg.INVITE_CODE);
-  if (!items.length) throw new Error('No finds in the sheet.');
+  const all = toItems(parseCsv(csv), /PASTE/i.test(cfg.INVITE_CODE || '') ? '' : cfg.INVITE_CODE);
+  const items = all.filter(i => !isBranded(i.fullName + ' ' + i.cat, cfg.BLOCKED_WORDS || []));
+  log(`Finds: ${all.length} in sheet, ${all.length - items.length} skipped for brand names, ${items.length} usable.`);
+  if (items.length < 2) throw new Error('Not enough unbranded finds to make a video. Add more finds without brand names to the sheet.');
   const picked = pickItems(items, state.used, cfg.ITEMS_PER_VIDEO || 5);
   const job = buildJob(picked, cfg, state.history.length);
-  log('Title:', job.title, '| items:', picked.map(i => i.name).join(' / '));
+  log('Items:', picked.map(i => i.name).join(' / '));
 
-  const r = await render(job);
-  if (!r.b64) throw new Error('Video came out empty.');
-  if (r.voiceError) log('Voice failed, video has no voice:', r.voiceError);
-  let bytes = Buffer.from(r.b64, 'base64'), mime = r.mime;
   await fs.rm(OUT, { recursive: true, force: true });
   await fs.mkdir(OUT, { recursive: true });
-  const raw = path.join(OUT, 'raw.' + (mime === 'video/mp4' ? 'mp4' : 'webm'));
-  await fs.writeFile(raw, bytes);
-  const mp4 = path.join(OUT, 'video.mp4');
-  if (await toMp4(raw, mp4)) { bytes = await fs.readFile(mp4); mime = 'video/mp4'; await fs.rm(raw); }
-  else log('ffmpeg not available, uploading the browser recording as-is.');
-  log(`Video: ${(bytes.length / 1e6).toFixed(1)} MB, ${r.seconds.toFixed(1)}s, ${mime}, voice: ${r.voice}`);
-
-  const title = (job.title + ' #shorts').slice(0, 100);
-  let videoId = null;
-  if (!dry) {
-    videoId = await upload(bytes, mime, {
-      snippet: { title, description: description(picked, cfg, job.title), categoryId: '26', tags: ['oopbuy', 'finds', 'haul', 'fashion'] },
-      status: { privacyStatus: cfg.PRIVACY || 'public', selfDeclaredMadeForKids: false }
-    });
-    log('Posted: https://youtube.com/shorts/' + videoId);
+  async function make(j, pageFile, name) {
+    const r = await render(j, pageFile);
+    if (!r.b64) throw new Error('Video came out empty.');
+    if (r.voiceError) log(name + ': voice failed, video has no voice:', r.voiceError);
+    let bytes = Buffer.from(r.b64, 'base64'), mime = r.mime;
+    const raw = path.join(OUT, name + '-raw.' + (mime === 'video/mp4' ? 'mp4' : 'webm'));
+    await fs.writeFile(raw, bytes);
+    const mp4 = path.join(OUT, name + '.mp4');
+    if (await toMp4(raw, mp4)) { bytes = await fs.readFile(mp4); mime = 'video/mp4'; await fs.rm(raw); }
+    else log('ffmpeg not available, using the browser recording as-is.');
+    log(`${name}: "${j.title}" ${(bytes.length / 1e6).toFixed(1)} MB, ${r.seconds.toFixed(1)}s, voice: ${r.voice}`);
+    return { bytes, mime };
   }
+
+  let videoId = null, tiktok = null;
+  const errors = [];
+  if (targets.includes('youtube')) {
+    try {
+      const v = await make(job, 'maker.html', 'youtube');
+      if (!dry) {
+        if (!ready.youtube) log('YouTube secrets are missing; skipping YouTube.');
+        else {
+          videoId = await upload(v.bytes, v.mime, {
+            snippet: { title: (job.title + ' #shorts').slice(0, 100), description: description(picked, cfg, job.title), categoryId: '26', tags: ['oopbuy', 'finds', 'haul', 'fashion'] },
+            status: { privacyStatus: cfg.PRIVACY || 'public', selfDeclaredMadeForKids: false }
+          });
+          log('YouTube: posted https://youtube.com/shorts/' + videoId);
+        }
+      }
+    } catch (e) { errors.push('YouTube: ' + e.message); }
+  }
+  if (targets.includes('tiktok')) {
+    try {
+      const tj = tiktokJob(job, picked, tt, state.history.length);
+      const v = await make(tj, tt.MAKER || 'maker-neon.html', 'tiktok');
+      if (!dry) {
+        if (!ready.tiktok) log('BUFFER_API_KEY secret is missing; skipping TikTok.');
+        else {
+          const url = await hostVideo(v.bytes);
+          log('Video link for Buffer:', url);
+          tiktok = await postTikTok(url, tiktokCaption(tj.title, tt));
+          log(`TikTok: handed to Buffer for @${tiktok.channel}, going live about ${tiktok.dueAt}`);
+        }
+      }
+    } catch (e) { errors.push('TikTok: ' + e.message); }
+  }
+  errors.forEach(e => log('PROBLEM', e));
+  if (!dry && !videoId && !tiktok) throw new Error(errors.join(' | ') || 'Nothing was posted.');
+  if (dry && errors.length) throw new Error(errors.join(' | '));
 
   if (!dry) {
     const now = Date.now();
     picked.forEach(i => { state.used[i.key] = now; });
+    state.posted[slot.key] = videoId || (tiktok && 'tiktok:' + tiktok.id);
   }
-  if (!dry) state.posted[slot.key] = videoId;
-  state.history.push({ at: new Date().toISOString(), slot: slot.key, title: job.title, videoId, items: picked.map(i => i.key), dry });
+  state.history.push({ at: new Date().toISOString(), slot: slot.key, title: job.title, videoId, tiktok: tiktok && tiktok.id, items: picked.map(i => i.key), dry, problems: errors.length ? errors : undefined });
   state.history = state.history.slice(-200);
   const keep = Object.keys(state.posted).sort().slice(-60); state.posted = Object.fromEntries(keep.map(k => [k, state.posted[k]]));
   await fs.mkdir(path.dirname(STATE_FILE), { recursive: true });
