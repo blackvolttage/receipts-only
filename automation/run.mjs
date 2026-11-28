@@ -6,6 +6,7 @@
 // Env:
 //   FORCE=1            post now, ignoring the schedule
 //   DRY_RUN=1          make the videos but do not post
+//   COUNT=5            with FORCE, make this many videos in one run (each with different finds)
 //   YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN     (YouTube)
 //   BUFFER_API_KEY, CLOUDINARY_CLOUD, CLOUDINARY_PRESET  (TikTok via Buffer)
 
@@ -314,13 +315,38 @@ async function main() {
   const items = all.filter(i => !isBranded(i.fullName + ' ' + i.cat, cfg.BLOCKED_WORDS || []));
   log(`Finds: ${all.length} in sheet, ${all.length - items.length} skipped for brand names, ${items.length} usable.`);
   if (items.length < 2) throw new Error('Not enough unbranded finds to make a video. Add more finds without brand names to the sheet.');
-  const picked = pickItems(items, state.used, cfg.ITEMS_PER_VIDEO || 5);
-  const job = buildJob(picked, cfg, state.history.length);
-  log('Items:', picked.map(i => i.name).join(' / '));
-
   await fs.rm(OUT, { recursive: true, force: true });
   await fs.mkdir(OUT, { recursive: true });
+  const count = force ? Math.max(1, Math.min(10, parseInt(env.COUNT || '1', 10) || 1)) : 1;
+  const tempUsed = { ...state.used }; // so a test batch still uses different finds each time
+  let posts = 0;
+  const allErrors = [];
+  for (let n = 1; n <= count; n++) {
+    if (count > 1) log(`----- video ${n} of ${count} -----`);
+    try { if (await one(n)) posts++; } catch (e) { allErrors.push(e.message); log('PROBLEM', e.message); }
+    await saveState();
+  }
+  if (!dry && !posts) throw new Error(allErrors.join(' | ') || 'Nothing was posted.');
+  if (dry && allErrors.length) throw new Error(allErrors.join(' | '));
+  log(`Done: ${dry ? 'made' : 'posted'} ${dry ? count - allErrors.length : posts} of ${count}.`);
+
+  async function saveState() {
+    state.history = state.history.slice(-300);
+    const keep = Object.keys(state.posted).sort().slice(-80); state.posted = Object.fromEntries(keep.map(k => [k, state.posted[k]]));
+    await fs.mkdir(path.dirname(STATE_FILE), { recursive: true });
+    await fs.writeFile(STATE_FILE, JSON.stringify(state, null, 2) + '\n');
+  }
+
+  async function one(n) {
+  const picked = pickItems(items, tempUsed, cfg.ITEMS_PER_VIDEO || 5);
+  const now0 = Date.now();
+  picked.forEach(i => { tempUsed[i.key] = now0 + n; });
+  const job = buildJob(picked, cfg, state.history.length);
+  log('Items:', picked.map(i => i.name).join(' / '));
+  const suffix = count > 1 ? '-' + n : '';
+
   async function make(j, pageFile, name) {
+    name += suffix;
     const r = await render(j, pageFile);
     if (!r.b64) throw new Error('Video came out empty.');
     if (r.voiceError) log(name + ': voice failed, video has no voice:', r.voiceError);
@@ -367,19 +393,17 @@ async function main() {
     } catch (e) { errors.push('TikTok: ' + e.message); }
   }
   errors.forEach(e => log('PROBLEM', e));
-  if (!dry && !videoId && !tiktok) throw new Error(errors.join(' | ') || 'Nothing was posted.');
-  if (dry && errors.length) throw new Error(errors.join(' | '));
-
-  if (!dry) {
+  const ok = !!(videoId || tiktok);
+  if (!dry && ok) {
     const now = Date.now();
     picked.forEach(i => { state.used[i.key] = now; });
-    state.posted[slot.key] = videoId || (tiktok && 'tiktok:' + tiktok.id);
+    state.posted[slot.key + suffix] = videoId || ('tiktok:' + tiktok.id);
   }
-  state.history.push({ at: new Date().toISOString(), slot: slot.key, title: job.title, videoId, tiktok: tiktok && tiktok.id, items: picked.map(i => i.key), dry, problems: errors.length ? errors : undefined });
-  state.history = state.history.slice(-200);
-  const keep = Object.keys(state.posted).sort().slice(-60); state.posted = Object.fromEntries(keep.map(k => [k, state.posted[k]]));
-  await fs.mkdir(path.dirname(STATE_FILE), { recursive: true });
-  await fs.writeFile(STATE_FILE, JSON.stringify(state, null, 2) + '\n');
+  state.history.push({ at: new Date().toISOString(), slot: slot.key + suffix, title: job.title, videoId, tiktok: tiktok && tiktok.id, items: picked.map(i => i.key), dry, problems: errors.length ? errors : undefined });
+  if (!dry && !ok) throw new Error(errors.join(' | ') || 'Nothing was posted.');
+  if (dry && errors.length) throw new Error(errors.join(' | '));
+  return ok;
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
